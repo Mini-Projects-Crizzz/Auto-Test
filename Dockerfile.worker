@@ -1,0 +1,20 @@
+# Dockerfile.worker - Entorno aislado para ejecutar los tests generados
+FROM python:3.11-slim
+
+# Instalar dependencias del sistema mínimas necesarias
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Instalar 'uv' para instalaciones ultra rápidas de librerías
+ADD https://astral.sh/uv/install.sh /uv-installer.sh
+RUN sh /uv-installer.sh && rm /uv-installer.sh
+ENV PATH="/root/.local/bin/:${PATH}"
+
+# Definir el directorio de trabajo dentro del contenedor
+WORKDIR /app
+
+# Por defecto, el contenedor esperará que montemos el volumen con los archivos
+# e iniciará ejecutando pytest con reporte de cobertura
+CMD ["uv", "run", "pytest", "--cov=.", "--cov-report=term-missing"]
