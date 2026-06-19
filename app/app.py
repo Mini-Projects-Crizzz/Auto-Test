@@ -47,7 +47,9 @@ def llamar_a_qwen(codigo_original, test_actual=None, error_log=None, coverage=No
     3. Para simular inputs, es OBLIGATORIO usar `mocker.patch('builtins.input', side_effect=[...])`. Si no mockeas input, dará OSError.
     4. Devuelve SOLO código Python ejecutable, sin texto en markdown ni explicaciones.
     5. Siempre añade `import pytest` al inicio de tu código devuelto.
-    6. NO inventes validaciones ni aserciones de excepciones (como ValueError) si el código original no las lanza explícitamente. Testea SOLO el comportamiento real del código.
+    6. Si es posible trata de mantener la metodología AAA (Arrange, Act, Assert) en tus tests para mayor claridad.
+    7. Si hay funciones que crees necesarias pero no existen, usar skip para omitirlas, pero en la descripcion del skip explica que función falta y por qué la omitiste. NO inventes funciones que no existen en el código original.
+    8. NO inventes validaciones ni aserciones de excepciones (como ValueError) si el código original no las lanza explícitamente. Testea SOLO el comportamiento real del código.
     """
     
     if error_log:
@@ -159,7 +161,8 @@ with col2:
                     image="test-worker",
                     command=cmd_docker,
                     volumes={run_path: {'bind': '/app', 'mode': 'rw'}},
-                    detach=True
+                    detach=True,
+                    auto_remove=True
                 )
                 
                 logs_output = ""
