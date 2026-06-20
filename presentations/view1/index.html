@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Auto-Test Agent - Deep Dive</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <header class="hero-section">
+        <div class="hero-content">
+            <h1>Auto-Test 🤖</h1>
+            <h2>Sistema Autónomo de QA basado en IA</h2>
+            <p>Generación, ejecución y auto-corrección de pruebas unitarias en entornos efímeros.</p>
+        </div>
+    </header>
+
+    <main class="content-wrapper">
+        <section class="info-section">
+            <h2 class="section-title">Flujo General</h2>
+            <!-- Creacion de lista para explicar el flujo del sistema-->
+            <p>El sistema opera en un flujo interno, de la siguiente manera:</p>
+            <ol class="flow-list">
+                <li><strong>Input del Usuario:</strong> El usuario carga un script Python, define el coverage objetivo y la cantidad máxima de reintentos.</li>
+                <li><strong>Generación de Tests:</strong> El LLM genera pruebas unitarias basadas en el código subido, siguiendo reglas estrictas de importación y uso de fixtures.</li>
+                <li><strong>Ejecución Aislada:</strong> Las pruebas se ejecutan dentro de un contenedor Docker efímero, garantizando seguridad y aislamiento total del host.</li>
+                <li><strong>Evaluación de Resultados:</strong> Se extrae el porcentaje de cobertura y los logs de error para retroalimentar al LLM.</li>
+                <li><strong>Auto-Corrección Iterativa:</strong> Si las pruebas fallan o no alcanzan el coverage, el LLM ajusta su generación en base a los errores específicos reportados por Pytest, repitiendo el ciclo hasta alcanzar los objetivos definidos.</li>
+                <li><strong>Entrega de Resultados:</strong> Una vez alcanzado el coverage objetivo, se entrega el conjunto de pruebas generado y los resultados de la ejecución.</li>
+            </ol>
+        </section>
+
+        <section class="info-section">
+            <h2 class="section-title">Arquitectura Componente a Componente</h2>
+            <div class="architecture-grid">
+                <div class="arch-card">
+                    <h3>1. Interfaz de Usuario (Streamlit)</h3>
+                    <p>Prototipo de interfaz que permite cargar el script objetivo (<code>.py</code>) y definir los KPIs del ciclo: Cobertura objetivo (ej. 80-100%) y Cantidad máxima de reintentos en caso de que la IA se equivoque.</p>
+                </div>
+                <div class="arch-card">
+                    <h3>2. Motor Cognitivo (Qwen 2.5 Coder)</h3>
+                    <p>Comunicación vía API local (Ollama). Recibe prompts fuertemente tipados con reglas inquebrantables, como el uso obligatorio de fixtures de <code>pytest</code> y bibliotecas como <code>capsys</code> y <code>mocker.patch</code>.</p>
+                </div>
+                <div class="arch-card">
+                    <h3>3. Sandbox de Ejecución (Docker API)</h3>
+                    <p>El código generado nunca toca el sistema operativo host. La librería <code>docker</code> para Python orquesta un contenedor efímero a partir de <code>Dockerfile.worker</code> que monta un volumen UUID único por sesión, aísla el entorno, ejecuta y finalmente se destruye.</p>
+                </div>
+            </div>
+        </section>
+
+        <section class="info-section">
+            <h2 class="section-title">Flujo de Auto-Corrección Detallado</h2>
+            <p>El núcleo del sistema reside en su bucle <code>while</code> que evalúa contínuamente los resultados del contendor Docker. El flujo se subdivide en:</p>
+            <ul class="detailed-list">
+                <li>
+                    <strong>Preparación del Workspace:</strong> Se crea una carpeta con un UUID único en <code>/workspace</code>. Se deposita el archivo <code>codigo_original.py</code> y se genera un <code>requirements.txt</code> inyectando <code>pytest-cov</code> y <code>pytest-mock</code>.
+                </li>
+                <li>
+                    <strong>Inyección de Contexto Dinámico al LLM:</strong> 
+                    <br><br>
+                    Si es el <i>primer intento</i>, se solicita un test estandar con instrucciones rígidas.<br>
+                    Si el test <i>falló</i> y Docker retornó un Exit Code distinto a 0, se le pasa a la IA el estatus exacto del error devuelto por Pytest (<code>error_del_contenedor</code>).<br>
+                    Si el test <i>pasó pero no alcanzó el coverage</i>, se informa el porcentaje actual para que asimile nuevos edge cases.
+                </li>
+                <li>
+                    <strong>Instalación y Testing Aislado:</strong> Se usa <code>uv pip install</code> dentro del contenedor para tiempos de instalación en microsegundos, y se extrae vía Expresiones Regulares (regex) el total de cobertura directamente del <i>stdout</i> del contenedor.
+                </li>
+            </ul>
+        </section>
+
+        <section class="info-section">
+            <h2 class="section-title">Prompts definidos</h2>
+            <p>El sistema usa reglas muy específicas para enjaular el comportamiento del LLM:</p>
+            <div class="rules-box">
+                <ol>
+                    <li>Exigencia de importar obligatoriamente el <code>codigo_original.py</code> de forma limpia.</li>
+                    <li>Verificacion de existencia de funciones y clases antes de usarlas para evitar la creación de funciones o clases no definidas.</li>
+                    <li>Reglas diferente para casos de errores y casos de éxito.</li>
+                    <li>Prohibición estricta de inventar lógica u obligar aserciones que el código base no retorna.</li>
+                </ol>
+            </div>
+        </section>
+
+        <section class="example-section">
+            <h2 class="section-title">Ejemplo de Uso</h2>
+
+            <div class="code-grid">
+                <div class="code-card">
+                    <h3>Ejemplo base (<code>prueba1.py</code>)</h3>
+                    <pre><code class="language-python">def contar_vocales(texto: str) -> int:
+    if not isinstance(texto, str):
+        raise TypeError("El argumento debe ser una cadena de texto")
+    
+    vocales = "aeiouAEIOU"
+    return sum(1 for letra in texto if letra in vocales)
+
+def es_palindromo(texto: str) -> bool:
+    if not texto:
+        return False
+    
+    # Limpiamos espacios y pasamos a minúsculas
+    limpio = ''.join(c.lower() for c in texto if c.isalnum())
+    return limpio == limpio[::-1]
+                    </code></pre>
+                </div>
+
+                <div class="code-card">
+                    <h3>Prueba unitaria generada por Qwen</h3>
+                    <pre><code class="language-python">import pytest
+from codigo_original import contar_vocales, es_palindromo
+
+def test_contar_vocales_con_cadena_vacia():
+    # Arrange
+    texto = ""
+    
+    # Act
+    resultado = contar_vocales(texto)
+    
+    # Assert
+    assert resultado == 0
+
+def test_contar_vocales_con_cadena_sin_vocales():
+    # Arrange
+    texto = "bcd"
+    
+    # Act
+    resultado = contar_vocales(texto)
+    
+    # Assert
+    assert resultado == 0
+
+def test_contar_vocales_con_cadena_con_vocales_minusculas():
+    # Arrange
+    texto = "aeiou"
+    
+    # Act
+    resultado = contar_vocales(texto)
+    
+    # Assert
+    assert resultado == 5
+
+def test_contar_vocales_con_cadena_con_vocales_mayusculas():
+    # Arrange
+    texto = "AEIOU"
+    
+    # Act
+    resultado = contar_vocales(texto)
+    
+    # Assert
+    assert resultado == 5
+
+def test_contar_vocales_con_cadena_mezcla_minusculas_y_mayusculas():
+    # Arrange
+    texto = "aBcDeFgHiJkLmNoPqRsTuVwXyZ"
+    
+    # Act
+    resultado = contar_vocales(texto)
+    
+    # Assert
+    assert resultado == 5
+
+def test_es_palindromo_con_cadena_vacia():
+    # Arrange
+    texto = ""
+    
+    # Act
+    resultado = es_palindromo(texto)
+    
+    # Assert
+    assert not resultado
+
+def test_es_palindromo_con_cadena_no_palindroma():
+    # Arrange
+    texto = "abcde"
+    
+    # Act
+    resultado = es_palindromo(texto)
+    
+    # Assert
+    assert not resultado
+
+def test_es_palindromo_con_cadena_palindroma_minusculas():
+    # Arrange
+    texto = "madam"
+    
+    # Act
+    resultado = es_palindromo(texto)
+    
+    # Assert
+    assert resultado
+
+def test_es_palindromo_con_cadena_palindroma_mayusculas():
+    # Arrange
+    texto = "Racecar"
+    
+    # Act
+    resultado = es_palindromo(texto)
+    
+    # Assert
+    assert resultado
+
+def test_es_palindromo_con_cadena_mezcla_minusculas_y_mayusculas():
+    # Arrange
+    texto = "Ablewasiereisawelba"
+    
+    # Act
+    resultado = es_palindromo(texto)
+    
+    # Assert
+    assert resultado
+
+def test_es_palindromo_con_cadena_con_espacios():
+    # Arrange
+    texto = "Was it a car or a cat I saw?"
+    
+    # Act
+    resultado = es_palindromo(texto)
+    
+    # Assert
+    assert resultado</code></pre>
+                </div>
+            </div>
+        
+            <div class="example-image">
+                <img src="../../Img/Try-prueba1-1fb34a49.png" alt="Ejecucion general">
+                <p>Figura 1. Resultado obtenido al ejecutar las pruebas</p>
+            </div>
+        </section>
+
+        <section class="repository">
+            <h2 class="section-title">Repositorio</h2>
+            <p>El código completo del proyecto está disponible en el siguiente repositorio de GitHub:</p>
+            <a href="https://github.com/Mini-Projects-Crizzz/Auto-Test" class="repo-link" target="_blank">Auto-Test</a>
+        </section>
+
+    </main>
+
+    <footer class="footer">
+        <p>Construido para entornos de QA</p>
+    </footer>
+</body>
+</html>
