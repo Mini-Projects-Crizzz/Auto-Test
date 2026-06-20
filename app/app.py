@@ -35,6 +35,33 @@ def extraer_coverage(log_texto):
         return int(match.group(1))
     return 0
 
+def extraccion_funciones(codigo_python):
+    """Extrae los nombres de las funciones definidas en el código Python."""
+    return re.findall(r"def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", codigo_python)
+
+def extraccion_clases(codigo_python):
+    """Extrae los nombres de las clases definidas en el código Python."""
+    return re.findall(r"class\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[:\(]", codigo_python)
+
+
+def extraer_dependencias(codigo_python):
+    """Extrae las librerías de terceros de un script de Python."""
+    
+    # Expresión regular para encontrar todos los imports de primer nivel
+    # (ej. import pandas, from numpy import ...).
+    imports = re.findall(r"^(?:from|import)\s+([a-zA-Z0-9_]+)", codigo_python, re.MULTILINE)
+    
+    # Lista de librerías estándar de Python (comunes).
+    # Una solución más robusta usaría stdlib-list, pero esto evita dependencias.
+    stdlib = {
+        "os", "sys", "re", "json", "datetime", "time", "math", "random", 
+        "collections", "itertools", "functools", "pathlib", "argparse",
+        "logging", "shutil", "subprocess", "typing", "unittest", "uuid"
+    }
+    
+    # Devolver solo las que no son estándar y son únicas
+    return sorted(list(set(imp for imp in imports if imp not in stdlib)))
+
 # 3. Función del Agente (LLM)
 def llamar_a_qwen(codigo_original, test_actual=None, error_log=None, coverage=None):
     """Se comunica con Qwen2.5-Coder localmente vía Ollama."""
@@ -42,6 +69,7 @@ def llamar_a_qwen(codigo_original, test_actual=None, error_log=None, coverage=No
     # Reglas estrictas que el LLM nunca debe olvidar
     instrucciones_base = """
     REGLAS CRÍTICAS:
+    0. Siempre lee el archivo detalles_codigo.txt para saber qué funciones, clases y dependencias existen en el código original. No asumas nada que no esté ahí.
     1. El código a testear está en un archivo llamado `codigo_original.py`. DEBES importarlo (ej. `from codigo_original import multiply, main`).
     2. Para capturar prints, usa el fixture `capsys` nativo de pytest pasándolo a tu test (ej. `def test_main(capsys, mocker):`).
     3. Para simular inputs, es OBLIGATORIO usar `mocker.patch('builtins.input', side_effect=[...])`. Si no mockeas input, dará OSError.
@@ -49,7 +77,11 @@ def llamar_a_qwen(codigo_original, test_actual=None, error_log=None, coverage=No
     5. Siempre añade `import pytest` al inicio de tu código devuelto.
     6. Si es posible trata de mantener la metodología AAA (Arrange, Act, Assert) en tus tests para mayor claridad.
     7. Si hay funciones que crees necesarias pero no existen, usar skip para omitirlas, pero en la descripcion del skip explica que función falta y por qué la omitiste. NO inventes funciones que no existen en el código original.
-    8. NO inventes validaciones ni aserciones de excepciones (como ValueError) si el código original no las lanza explícitamente. Testea SOLO el comportamiento real del código.
+    8. EXACTITUD EN TEXTOS: Si una aserción falla por diferencias de acentos, espacios o faltan prefijos (String diff), COPIA el valor exacto del 'diff:' del log. NO intentes predecir de forma humana ni agregues "Error:" a menos que sea explícito.
+    9. NO inventes validaciones ni aserciones de excepciones (como ValueError) si el código original no las lanza explícitamente. Testea SOLO el comportamiento real del código.
+    10. IMPORTACIONES CLAVE: NO intentes importar built-ins como `ValueError` o `Exception` desde `codigo_original`. Si necesitas usar librerías estándar como `json` u `os` en tu test, impórtalas globalmente al principio del código (`import json`).
+    11. Usa solo las funciones que existen en el código original. Para ello usa la funcion extraccion_funciones(codigo_original) para saber que funciones existen y cuales no. Si necesitas usar una función que no existe, haz un skip con la razón.
+    12. Usa solo las clases que existen en el código original, si no existen, ignora esta regla y trabaja solo con las funciones definidas que existan. Para ello usa la funcion extraccion_clases(codigo_original) para saber que clases existen y cuales no. Si necesitas usar una clase que no existe, haz un skip con la razón.
     """
     
     if error_log:
@@ -118,14 +150,31 @@ with col2:
         with open(os.path.join(run_path, "codigo_original.py"), "w", encoding="utf-8") as f:
             f.write(code_content)
             
-        # Generar un requirements.txt base para que el contenedor pueda correr pytest
+        # Generar un requirements.txt dinámico para el contenedor
+        reqs = ["pytest", "pytest-cov", "pytest-mock"]
+        
+        # Extraer dependencias automáticamente del código subido
+        dependencias_detectadas = extraer_dependencias(code_content)
+        if dependencias_detectadas:
+            reqs.extend(dependencias_detectadas)
+            st.info(f"🔍 Dependencias detectadas: `{', '.join(dependencias_detectadas)}`")
+
+        funciones_detectadas = extraccion_funciones(code_content)
+        clases_detectadas = extraccion_clases(code_content)
+        st.info(f"🔍 Funciones detectadas: `{', '.join(funciones_detectadas)}`")
+        st.info(f"🔍 Clases detectadas: `{', '.join(clases_detectadas)}`")
+        with open(os.path.join(run_path, "detalles_codigo.txt"), "w", encoding="utf-8") as f:
+            f.write(f"Funciones detectadas:\n{', '.join(funciones_detectadas)}\n\n")
+            f.write(f"Clases detectadas:\n{', '.join(clases_detectadas)}\n\n")
+            f.write(f"Dependencias detectadas:\n{', '.join(dependencias_detectadas)}\n")
+
         with open(os.path.join(run_path, "requirements.txt"), "w", encoding="utf-8") as f:
-            f.write("pytest\npytest-cov\npytest-mock\n")
+            f.write("\n".join(reqs) + "\n")
             
         status_box = st.empty()
         logs_box = st.empty()
         
-        current_retry = 0
+        current_retry = -1
         coverage_reached = 0
         success = False
         
@@ -161,8 +210,7 @@ with col2:
                     image="test-worker",
                     command=cmd_docker,
                     volumes={run_path: {'bind': '/app', 'mode': 'rw'}},
-                    detach=True,
-                    auto_remove=True
+                    detach=True
                 )
                 
                 logs_output = ""
